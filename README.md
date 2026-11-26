@@ -277,6 +277,17 @@ Edit the default in the sbatch file, or set it for one submission:
 `MAX_NEW_TOKENS=512 bash slurm/submit.sh inference`. The same convention is
 used in every demo. A different model must be in the shared cache (section 2).
 
+> **Set a knob in front of the command, do not `export` it.** A variable
+> written in front of `bash slurm/submit.sh` reaches the job (`sbatch` passes
+> the environment on) and applies to that one submission only. An
+> `export MAX_STEPS=50` stays in your shell and silently applies to **every**
+> later submission — and several demos share names (`MAX_STEPS`,
+> `BATCH_SIZE`, `LEARNING_RATE`, `MAX_SEQ_LEN`, `SEED`), so your BERT run
+> would get the SFT setting too. If you did export one, `unset` it. A plain
+> `MAX_STEPS=50` on its own line (without `export`) does not reach the job at
+> all. The GPU count and time limit are `#SBATCH` lines, not variables: use
+> `--gpus` and `--time` for those.
+
 ---
 
 ## 5. Demo 2 — DistilBERT fine-tune on SST-2
