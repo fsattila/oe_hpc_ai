@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from datasets import load_dataset
 from transformers import (
     AutoModelForCausalLM,
@@ -30,6 +31,7 @@ from transformers import (
     Trainer,
     TrainingArguments,
 )
+from transformers.trainer_utils import get_last_checkpoint
 
 
 def parse_args() -> argparse.Namespace:
@@ -63,6 +65,13 @@ def parse_args() -> argparse.Namespace:
                    default=int(os.environ.get("SAVE_STEPS", "200")))
     p.add_argument("--seed", type=int,
                    default=int(os.environ.get("SEED", "42")))
+    p.add_argument("--save_model", type=int, choices=[0, 1],
+                   default=int(os.environ.get("SAVE_MODEL", "0")),
+                   help="1: save the final model into --output_dir.")
+    p.add_argument("--resume_from",
+                   default=os.environ.get("RESUME_FROM", ""),
+                   help="Run dir of an earlier, unfinished run; training"
+                        " continues from its last checkpoint-* subdir.")
     return p.parse_args()
 
 
@@ -192,7 +201,8 @@ def main() -> None:
         warmup_steps=args.warmup_steps,
         lr_scheduler_type="cosine",
         logging_steps=args.logging_steps,
-        save_steps=args.save_steps,
+        save_strategy="steps",
+        save_steps=args.save_steps,   # checkpoint = weights + optimizer + scheduler state
         save_total_limit=1,
         seed=args.seed,
         bf16=True,
@@ -217,11 +227,14 @@ def main() -> None:
         processing_class=tokenizer,
     )
 
-    train_result = trainer.train()
-    trainer.save_model(args.output_dir)
+    resume_ckpt = resolve_resume(args.resume_from, is_main, "sft")
+    train_result = trainer.train(resume_from_checkpoint=resume_ckpt)
+    if args.save_model:
+        trainer.save_model(args.output_dir)
 
     if is_main:
-        metrics = train_result.metrics
+        metrics = dict(train_result.metrics)
+        metrics.update(run_info(args, resume_ckpt))
         print(f"[sft] training done: {metrics}", flush=True)
         with open(Path(args.output_dir) / "final_metrics.json", "w") as f:
             json.dump(metrics, f, indent=2)
@@ -286,6 +299,34 @@ def main() -> None:
 
         with open(Path(args.output_dir) / "sanity_check.json", "w") as f:
             json.dump(sanity_outputs, f, ensure_ascii=False, indent=2)
+
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def resolve_resume(resume_from: str, is_main: bool, tag: str):
+    """Return the last checkpoint-* dir under resume_from, or None."""
+    if not resume_from:
+        return None
+    ckpt = get_last_checkpoint(resume_from)
+    if ckpt is None:
+        raise SystemExit(f"[{tag}] no checkpoint-* found in {resume_from}")
+    if is_main:
+        print(f"[{tag}] resuming from {ckpt}", flush=True)
+    return ckpt
+
+
+def run_info(args, resume_ckpt) -> dict:
+    """Run facts that the per-user summary (scripts/collect_results.py) reads."""
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    return {
+        "job_id": os.environ.get("SLURM_JOB_ID", ""),
+        "num_gpus": world,
+        "max_steps": args.max_steps,
+        "global_batch_size": (args.per_device_train_batch_size
+                              * args.gradient_accumulation_steps * world),
+        "resumed_from": Path(resume_ckpt).name if resume_ckpt else None,
+    }
 
 
 if __name__ == "__main__":
