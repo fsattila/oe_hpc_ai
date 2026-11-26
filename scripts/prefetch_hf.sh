@@ -1,16 +1,20 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# Pre-download HuggingFace models and datasets into the per-user cache on
-# /scratch. Run this ONCE on a Komondor login node before submitting any
-# SLURM jobs — compute nodes have no internet access, so every weight and
-# every dataset shard must already be present in HF_HOME.
+# Check the HuggingFace cache and download only what is missing. Run on a
+# Komondor LOGIN node (compute nodes have no internet access).
 #
 # Usage:
-#   export HF_TOKEN=hf_...     # required for gated repos (xlam-function-calling-60k)
-#   bash scripts/prefetch_hf.sh
+#   bash scripts/prefetch_hf.sh                 # check the shared cache
+#   bash scripts/prefetch_hf.sh --check_only    # report only, never download
 #
-# To change which models / datasets are downloaded, edit the DEFAULT_MODELS
-# and DEFAULT_DATASETS lists at the top of scripts/prefetch_hf.py.
+# By default it works on the SHARED cache (/scratch/p_oe_hpc/hf_cache). If
+# everything is there it downloads nothing and needs no HF_TOKEN. To use a
+# cache of your own instead (real-life setup), point HF_HOME_HOST at it:
+#   export HF_TOKEN=hf_...
+#   HF_HOME_HOST=/scratch/p_oe_hpc/$USER/hf_cache bash scripts/prefetch_hf.sh
+#
+# To change which models / datasets are used, edit DEFAULT_MODELS and
+# DEFAULT_DATASETS at the top of scripts/prefetch_hf.py.
 # ---------------------------------------------------------------------------
 
 set -euo pipefail
@@ -19,9 +23,10 @@ set -euo pipefail
 # paths under ~/.vscode-server that do not exist inside the container).
 unset SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS
 
-PROJECT_DIR=${PROJECT_DIR:-$(pwd)}
-SIF_PATH=${SIF_PATH:-/scratch/p_oe_hpc/transformers-gpu.sif}
-HF_HOME_HOST=${HF_HOME_HOST:-/scratch/p_oe_hpc/${USER}/hf_cache}
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "${here}")"
+# Shared paths (SIF_PATH, HF_HOME_HOST) come from the one place they are defined.
+source "${PROJECT_DIR}/slurm/common.sh"
 
 mkdir -p "${HF_HOME_HOST}"
 
@@ -33,4 +38,4 @@ singularity exec \
     --env HF_HOME=/data/cache \
     --env HF_TOKEN="${HF_TOKEN:-}" \
     "${SIF_PATH}" \
-    python3 /workspace/scripts/prefetch_hf.py
+    python3 /workspace/scripts/prefetch_hf.py "$@"
