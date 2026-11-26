@@ -6,19 +6,17 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=00:30:00
-#SBATCH --output=/scratch/p_oe_hpc/%u/oe_hpc_ai/output/%x_%j/slurm.out
-#SBATCH --error=/scratch/p_oe_hpc/%u/oe_hpc_ai/output/%x_%j/slurm.err
+#SBATCH --output=/project/p_oe_hpc/%u/results/%x_%j/slurm.out
+#SBATCH --error=/project/p_oe_hpc/%u/results/%x_%j/slurm.err
 
 # ---------------------------------------------------------------------------
 # Demo 2 (single GPU): DistilBERT fine-tune on GLUE/SST-2.
 # Submit with:  bash slurm/submit.sh bert_finetune
 # ---------------------------------------------------------------------------
 
-export PROJECT_DIR=${PROJECT_DIR:-$(pwd)}
-export SIF_PATH=${SIF_PATH:-/scratch/p_oe_hpc/transformers-gpu.sif}
-export HF_HOME_HOST=${HF_HOME_HOST:-/scratch/p_oe_hpc/${USER}/hf_cache}
-export OUTPUT_ROOT=${OUTPUT_ROOT:-/scratch/p_oe_hpc/${USER}/oe_hpc_ai/output}
-export RUN_DIR="${OUTPUT_ROOT}/${SLURM_JOB_NAME}_${SLURM_JOB_ID}"
+# Storage layout (own + shared folders), container helper, stage-out.
+# PROJECT_DIR is set by slurm/submit.sh.
+source "${PROJECT_DIR:?submit with: bash slurm/submit.sh <job>}/slurm/common.sh"
 
 export MODEL_NAME_OR_PATH=${MODEL_NAME_OR_PATH:-distilbert-base-uncased}
 export DATASET_NAME=${DATASET_NAME:-glue}
@@ -32,18 +30,12 @@ export WARMUP_STEPS=${WARMUP_STEPS:-50}
 export WEIGHT_DECAY=${WEIGHT_DECAY:-0.01}
 export LOGGING_STEPS=${LOGGING_STEPS:-20}
 export EVAL_STEPS=${EVAL_STEPS:-100}
-export SAVE_STEPS=${SAVE_STEPS:-500}
+export CKPT_STEPS=${CKPT_STEPS:-250}         # checkpoint every N steps (kept: last one)
+export KEEP_MODEL=${KEEP_MODEL:-0}          # 1: copy the final model to /project as model.tar
+export SAVE_MODEL=${SAVE_MODEL:-${KEEP_MODEL}}  # 1: save the final model (on scratch)
 export SEED=${SEED:-42}
 
-module load singularity/4.0
-
-singularity exec \
-    --nv \
-    --bind "${PROJECT_DIR}:/workspace" \
-    --bind "${HF_HOME_HOST}:/data/cache" \
-    --bind "${RUN_DIR}:/output" \
-    --env HF_HOME=/data/cache \
-    "${SIF_PATH}" \
+run_in_container \
     python3 /workspace/src/bert_finetune.py \
         --model_name_or_path "${MODEL_NAME_OR_PATH}" \
         --dataset_name "${DATASET_NAME}" \
@@ -58,5 +50,9 @@ singularity exec \
         --weight_decay "${WEIGHT_DECAY}" \
         --logging_steps "${LOGGING_STEPS}" \
         --eval_steps "${EVAL_STEPS}" \
-        --save_steps "${SAVE_STEPS}" \
-        --seed "${SEED}"
+        --save_steps "${CKPT_STEPS}" \
+        --seed "${SEED}" \
+        ${RESUME_DIR:+--resume_from /resume}
+
+# Copy results to /project; on success remove the scratch working dir.
+stage_out $?
