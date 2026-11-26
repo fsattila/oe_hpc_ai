@@ -64,14 +64,17 @@ run_in_container() {
 }
 
 # stage_out <exit code>
-#   Copies the small result files (*.json) from scratch to project. If the run
+#   Copies the small result files (results / metrics / sanity check JSON) from scratch to project. If the run
 #   succeeded, it then deletes the scratch working dir (checkpoints included)
 #   and, after a --resume, the earlier run dir as well. If the run failed, the
 #   scratch dir is kept. A job killed at its time limit never reaches this
 #   point, so its scratch dir (and its checkpoint) is kept for --resume.
 stage_out() {
     local rc=$1
-    cp -p "${RUN_DIR}"/*.json "${RESULT_DIR}/" 2>/dev/null || true
+    local f
+    for f in results.json final_metrics.json sanity_check.json; do
+        [[ -f "${RUN_DIR}/${f}" ]] && cp -p "${RUN_DIR}/${f}" "${RESULT_DIR}/"
+    done
 
     if [[ "${KEEP_MODEL:-0}" == "1" && -f "${RUN_DIR}/model.safetensors" ]]; then
         # One tar file instead of many small files: the HDD tier prefers that.
