@@ -1,30 +1,51 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# Generic submit wrapper for the SLURM scripts under slurm/.
+# Submit wrapper for the SLURM scripts under slurm/.
 #
 # Usage:
-#   bash slurm/submit.sh <job_name>          # e.g. "inference", "bert_finetune"
+#   bash slurm/submit.sh <job_name> [--gpus N] [--time HH:MM:SS] [--resume JOBID]
 #
-# To change the SLURM account, reservation, or per-user output root, edit the
-# ACCOUNT / RESERVATION / OUTPUT_ROOT defaults in the block below. Setting
-# RESERVATION="" submits the job without a reservation flag.
+#   <job_name>        inference | bert_finetune | bert_finetune_ddp
+#                     | agentic_sft | agentic_sft_ddp
+#   --gpus N          number of GPUs (only for the *_ddp jobs); CPUs and
+#                     memory are scaled with it
+#   --time HH:MM:SS   override the job's time limit
+#   --resume JOBID    continue an earlier, unfinished run of the same job from
+#                     its last checkpoint (training jobs only)
 #
-# Why a wrapper instead of a plain `sbatch slurm/<name>.sh`?
-#   The sbatch scripts write logs to ${OUTPUT_ROOT}/<job_name>_<jobid>/slurm.out
-#   via #SBATCH --output. SLURM opens that file BEFORE the job body runs, so
-#   the parent directory must already exist. We submit the job in held state
-#   (--hold), create the run dir using the assigned job ID, then release it.
+# What it does:
+#   1. checks that your own folders exist (README step 0)
+#   2. refuses to submit while you already have a job in the queue:
+#      one job per student at a time keeps the shared quota safe
+#   3. submits the job held, creates its results dir on /project (Slurm
+#      opens slurm.out there BEFORE the job starts), then releases it
+#
+# To change the account or reservation, edit ACCOUNT / RESERVATION below.
+# RESERVATION="" submits without a reservation.
 # ---------------------------------------------------------------------------
 
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-    echo "Usage: $0 <job_name>" >&2
-    echo "  e.g. $0 inference" >&2
+usage() {
+    echo "Usage: $0 <job_name> [--gpus N] [--time HH:MM:SS] [--resume JOBID]" >&2
     exit 2
-fi
+}
 
+[[ $# -ge 1 ]] || usage
 JOB_NAME=$1
+shift
+
+GPUS=""
+TIME_LIMIT=""
+RESUME_JOBID=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --gpus)   GPUS=${2:?--gpus needs a number}; shift 2 ;;
+        --time)   TIME_LIMIT=${2:?--time needs HH:MM:SS}; shift 2 ;;
+        --resume) RESUME_JOBID=${2:?--resume needs a job id}; shift 2 ;;
+        *)        usage ;;
+    esac
+done
 
 # Drop SSL/CA env vars leaked by the host shell (e.g. VS Code Remote injects
 # paths under ~/.vscode-server that do not exist on compute nodes or inside
@@ -32,27 +53,74 @@ JOB_NAME=$1
 unset SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS
 
 ACCOUNT=${ACCOUNT:-p_oe_hpc}
-RESERVATION=${RESERVATION-oe_hpc}
-OUTPUT_ROOT=${OUTPUT_ROOT:-/scratch/p_oe_hpc/${USER}/oe_hpc_ai/output}
+RESERVATION=${RESERVATION-oe_hpc_gpu}
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-script="${here}/${JOB_NAME}.sh"
+export PROJECT_DIR="$(dirname "${here}")"
+# shellcheck source=common.sh
+source "${here}/common.sh"
 
-if [[ ! -f "${script}" ]]; then
-    echo "No such SLURM script: ${script}" >&2
+script="${here}/${JOB_NAME}.sh"
+if [[ ! -f "${script}" || "${JOB_NAME}" == "common" || "${JOB_NAME}" == "submit" ]]; then
+    echo "No such job: ${JOB_NAME} (see the files under ${here})" >&2
     exit 2
 fi
 
-mkdir -p "${OUTPUT_ROOT}"
+# 1. Own folders
+if [[ ! -d "${USER_SCRATCH}" || ! -d "${USER_PROJECT}" ]]; then
+    echo "Your own folders are missing. Create them once with:" >&2
+    echo "  mkdir -p ${USER_PROJECT} ${USER_SCRATCH}" >&2
+    exit 1
+fi
+
+# 2. One job at a time
+queued=$(squeue -u "${USER}" -h -o "%i %j %T")
+if [[ -n "${queued}" ]]; then
+    echo "You already have a job in the queue; wait until it finishes:" >&2
+    echo "${queued}" >&2
+    exit 1
+fi
 
 extra_args=( --account="${ACCOUNT}" )
 if [[ -n "${RESERVATION}" ]]; then
     extra_args+=( --reservation="${RESERVATION}" )
 fi
 
+if [[ -n "${GPUS}" ]]; then
+    if [[ "${JOB_NAME}" != *_ddp ]]; then
+        echo "--gpus is only for the multi-GPU jobs (*_ddp)." >&2
+        exit 2
+    fi
+    if ! [[ "${GPUS}" =~ ^[1-4]$ ]]; then
+        echo "--gpus must be 1..4 (one node has 4 GPUs)." >&2
+        exit 2
+    fi
+    extra_args+=( --gres="gpu:${GPUS}" --cpus-per-task=$((4 * GPUS)) --mem=$((48 * GPUS))G )
+fi
+
+if [[ -n "${TIME_LIMIT}" ]]; then
+    extra_args+=( --time="${TIME_LIMIT}" )
+fi
+
+unset RESUME_DIR
+if [[ -n "${RESUME_JOBID}" ]]; then
+    RESUME_DIR="${RUNS_ROOT}/${JOB_NAME}_${RESUME_JOBID}"
+    if ! ls -d "${RESUME_DIR}"/checkpoint-* >/dev/null 2>&1; then
+        echo "No checkpoint to resume from in ${RESUME_DIR}" >&2
+        echo "(--resume needs an unfinished run of the same job)" >&2
+        exit 1
+    fi
+    export RESUME_DIR
+fi
+
+mkdir -p "${RUNS_ROOT}" "${RESULTS_ROOT}"
+
 JOB_ID=$(sbatch --parsable --hold "${extra_args[@]}" "${script}")
-RUN_DIR="${OUTPUT_ROOT}/${JOB_NAME}_${JOB_ID}"
-mkdir -p "${RUN_DIR}"
+mkdir -p "${RESULTS_ROOT}/${JOB_NAME}_${JOB_ID}"
 scontrol release "${JOB_ID}"
 
-echo "Submitted ${JOB_ID} -> ${RUN_DIR}"
+echo "Submitted ${JOB_ID}"
+echo "  working dir (scratch): ${RUNS_ROOT}/${JOB_NAME}_${JOB_ID}"
+echo "  results     (project): ${RESULTS_ROOT}/${JOB_NAME}_${JOB_ID}"
+[[ -n "${RESUME_JOBID}" ]] && echo "  resuming from:         ${RESUME_DIR}"
+exit 0
