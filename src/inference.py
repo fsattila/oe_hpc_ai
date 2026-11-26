@@ -111,8 +111,17 @@ def main() -> None:
 
     out_path = Path(args.output_dir) / "results.json"
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump({"model": args.model_name_or_path, "results": results}, f,
+        # The first prompt includes CUDA / kernel warm-up, so the summary
+        # throughput leaves it out.
+        warm = results[1:] or results
+        mean_tps = sum(r["tokens_per_second"] for r in warm) / len(warm)
+        json.dump({"model": args.model_name_or_path,
+                   "job_id": os.environ.get("SLURM_JOB_ID", ""),
+                   "num_gpus": 1,
+                   "mean_tokens_per_second_after_warmup": mean_tps,
+                   "results": results}, f,
                   ensure_ascii=False, indent=2)
+    print(f"[inference] mean tok/s after warm-up: {mean_tps:.1f}", flush=True)
     print(f"[inference] wrote {out_path}", flush=True)
 
 
